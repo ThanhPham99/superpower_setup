@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 import {
   logInfo,
@@ -19,21 +19,37 @@ import {
 const REPO_URL = "https://github.com/obra/superpowers.git";
 const TOTAL_STEPS = 5;
 
-// Các thư mục/files cần copy từ repo superpowers
-// Theo docs Antigravity: skills đặt trong .agents/skills/<skill-folder>/ (workspace-specific)
+// Directories/files to copy from superpowers repo
+// Per Antigravity docs: skills go in .agents/skills/<skill-folder>/ (workspace-specific)
 // Ref: https://antigravity.google/docs/skills
-const COPY_MAP = [
+const LOCAL_COPY_MAP = [
   { source: "skills", dest_sub: join(".agents", "skills", "superpowers"), type: "dir" },
   { source: "agents", dest_sub: join(".agents", "agents", "superpowers"), type: "dir" },
   { source: "commands", dest_sub: join(".agents", "commands", "superpowers"), type: "dir" },
   { source: "hooks", dest_sub: join(".agents", "hooks", "superpowers"), type: "dir" },
 ];
 
+// Global mode: skills go in ~/.gemini/antigravity/
+// No .agents/ prefix needed since the root is already ~/.gemini/antigravity/
+const GLOBAL_COPY_MAP = [
+  { source: "skills", dest_sub: join("skills", "superpowers"), type: "dir" },
+  { source: "agents", dest_sub: join("agents", "superpowers"), type: "dir" },
+  { source: "commands", dest_sub: join("commands", "superpowers"), type: "dir" },
+  { source: "hooks", dest_sub: join("hooks", "superpowers"), type: "dir" },
+];
+
 /**
- * Tạo nội dung GEMINI.md cho project đích
- * References đến tất cả skills đã cài đặt
+ * Resolve the global Antigravity directory (cross-platform)
  */
-function buildGeminiMdContent(skills_dir) {
+function resolveGlobalDir() {
+  return join(homedir(), ".gemini", "antigravity");
+}
+
+/**
+ * Build GEMINI.md content for the target project
+ * References all installed skills
+ */
+function buildGeminiMdContent({ is_global = false } = {}) {
   const lines = [
     "# Superpowers Skills",
     "",
@@ -41,20 +57,29 @@ function buildGeminiMdContent(skills_dir) {
     "",
   ];
 
-  // Tham chiếu đến skills theo cấu trúc Antigravity (.agents/skills/)
-  lines.push("@./.agents/skills/superpowers/using-superpowers/SKILL.md");
-  lines.push("@./.agents/skills/superpowers/using-superpowers/references/gemini-tools.md");
-  lines.push("");
+  if (is_global) {
+    // Global: relative reference from ~/.gemini/ → ~/.gemini/antigravity/skills/
+    lines.push("@./antigravity/skills/superpowers/using-superpowers/SKILL.md");
+    lines.push("@./antigravity/skills/superpowers/using-superpowers/references/gemini-tools.md");
+  } else {
+    // Local: relative reference from project root → .agents/skills/
+    lines.push("@./.agents/skills/superpowers/using-superpowers/SKILL.md");
+    lines.push("@./.agents/skills/superpowers/using-superpowers/references/gemini-tools.md");
+  }
 
+  lines.push("");
   return lines.join("\n");
 }
 
 /**
- * Cập nhật hoặc tạo GEMINI.md ở root project
+ * Create or update GEMINI.md at the project root
  */
-function setupGeminiMd(target_dir, is_force) {
-  const gemini_md_path = join(target_dir, "GEMINI.md");
-  const superpowers_content = buildGeminiMdContent(target_dir);
+function setupGeminiMd(target_dir, is_force, { is_global = false } = {}) {
+  // Global: GEMINI.md lives at ~/.gemini/GEMINI.md
+  // Local: GEMINI.md lives at <project>/GEMINI.md
+  const gemini_md_dir = is_global ? join(homedir(), ".gemini") : target_dir;
+  const gemini_md_path = join(gemini_md_dir, "GEMINI.md");
+  const superpowers_content = buildGeminiMdContent({ is_global });
   const MARKER_START = "<!-- SUPERPOWERS_START -->";
   const MARKER_END = "<!-- SUPERPOWERS_END -->";
   const wrapped_content = `${MARKER_START}\n${superpowers_content}\n${MARKER_END}`;
@@ -62,61 +87,61 @@ function setupGeminiMd(target_dir, is_force) {
   if (existsSync(gemini_md_path)) {
     const existing_content = readFileSync(gemini_md_path, "utf-8");
 
-    // Kiểm tra xem đã có section superpowers chưa
+    // Check if superpowers section already exists
     if (existing_content.includes(MARKER_START)) {
       if (!is_force) {
-        logWarning("GEMINI.md đã chứa cấu hình superpowers. Dùng --force để ghi đè.");
+        logWarning("GEMINI.md already contains superpowers config. Use --force to overwrite.");
         return false;
       }
-      // Replace section cũ
+      // Replace existing section
       const regex = new RegExp(
         `${escapeRegex(MARKER_START)}[\\s\\S]*?${escapeRegex(MARKER_END)}`,
         "g"
       );
       const updated_content = existing_content.replace(regex, wrapped_content);
       writeFileSync(gemini_md_path, updated_content, "utf-8");
-      logSuccess("Đã cập nhật section superpowers trong GEMINI.md");
+      logSuccess("Updated superpowers section in GEMINI.md");
     } else {
-      // Append vào cuối file
+      // Append to end of file
       const updated_content = `${existing_content}\n\n${wrapped_content}\n`;
       writeFileSync(gemini_md_path, updated_content, "utf-8");
-      logSuccess("Đã thêm cấu hình superpowers vào GEMINI.md");
+      logSuccess("Appended superpowers config to GEMINI.md");
     }
   } else {
     writeFileSync(gemini_md_path, `${wrapped_content}\n`, "utf-8");
-    logSuccess("Đã tạo GEMINI.md với cấu hình superpowers");
+    logSuccess("Created GEMINI.md with superpowers config");
   }
 
   return true;
 }
 
 /**
- * Copy gemini-extension.json vào root project
+ * Copy gemini-extension.json to project root
  */
 function setupGeminiExtension(repo_dir, target_dir, is_force) {
   const source_path = join(repo_dir, "gemini-extension.json");
   const dest_path = join(target_dir, "gemini-extension.json");
 
   if (!existsSync(source_path)) {
-    logWarning("Không tìm thấy gemini-extension.json trong repo.");
+    logWarning("gemini-extension.json not found in repo.");
     return;
   }
 
   if (existsSync(dest_path) && !is_force) {
-    logWarning("gemini-extension.json đã tồn tại. Dùng --force để ghi đè.");
+    logWarning("gemini-extension.json already exists. Use --force to overwrite.");
     return;
   }
 
-  // Đọc và chỉnh sửa contextFileName path
+  // Read and adjust contextFileName path
   const extension_content = JSON.parse(readFileSync(source_path, "utf-8"));
   extension_content.contextFileName = "GEMINI.md";
 
   writeFileSync(dest_path, JSON.stringify(extension_content, null, 2) + "\n", "utf-8");
-  logSuccess("Đã copy gemini-extension.json");
+  logSuccess("Copied gemini-extension.json");
 }
 
 /**
- * Thêm .agents vào .gitignore nếu chưa có
+ * Add .agents to .gitignore if not already present
  */
 function setupGitignore(target_dir) {
   const gitignore_path = join(target_dir, ".gitignore");
@@ -127,17 +152,17 @@ function setupGitignore(target_dir) {
     const lines = content.split(/\r?\n/).map((l) => l.trim());
 
     if (lines.includes(entry) || lines.includes(entry + "/")) {
-      logInfo(".agents đã có trong .gitignore");
+      logInfo(".agents already exists in .gitignore");
       return;
     }
 
-    // Append vào cuối file
+    // Append to end of file
     const separator = content.endsWith("\n") ? "" : "\n";
     writeFileSync(gitignore_path, `${content}${separator}\n# Superpowers skills\n${entry}\n`, "utf-8");
-    logSuccess("Đã thêm .agents vào .gitignore");
+    logSuccess("Added .agents to .gitignore");
   } else {
     writeFileSync(gitignore_path, `# Superpowers skills\n${entry}\n`, "utf-8");
-    logSuccess("Đã tạo .gitignore với .agents");
+    logSuccess("Created .gitignore with .agents");
   }
 }
 
@@ -151,63 +176,65 @@ function escapeRegex(str) {
 /**
  * Main init function
  */
-export function runInit({ target_dir, branch, is_force, is_update }) {
-  const resolved_target = resolve(target_dir);
-  const action_name = is_update ? "Cập nhật" : "Cài đặt";
+export function runInit({ target_dir, branch, is_force, is_update, is_global = false }) {
+  const resolved_target = is_global ? resolveGlobalDir() : resolve(target_dir);
+  const action_name = is_update ? "Update" : "Install";
+  const mode_label = is_global ? "GLOBAL" : "LOCAL";
+  const copy_map = is_global ? GLOBAL_COPY_MAP : LOCAL_COPY_MAP;
   const temp_dir = join(tmpdir(), `superpower_setup_${randomBytes(6).toString("hex")}`);
 
   console.log("");
   console.log(
-    `${LOG_COLORS.bold}${LOG_COLORS.magenta}⚡ Superpower Setup${LOG_COLORS.reset} - ${action_name} superpowers skills`
+    `${LOG_COLORS.bold}${LOG_COLORS.magenta}⚡ Superpower Setup${LOG_COLORS.reset} - ${action_name} superpowers skills ${LOG_COLORS.cyan}[${mode_label}]${LOG_COLORS.reset}`
   );
   console.log(`${LOG_COLORS.dim}   Target: ${resolved_target}${LOG_COLORS.reset}`);
   console.log(`${LOG_COLORS.dim}   Branch: ${branch}${LOG_COLORS.reset}`);
   console.log("");
 
-  // ── Step 1: Kiểm tra git ──────────────────────────────────────────
-  logStep(1, TOTAL_STEPS, "Kiểm tra prerequisites...");
+  // ── Step 1: Check git ──────────────────────────────────────────────
+  logStep(1, TOTAL_STEPS, "Checking prerequisites...");
 
   if (!checkGitInstalled()) {
-    logError("Git chưa được cài đặt. Vui lòng cài đặt git trước.");
-    logInfo("Tải git tại: https://git-scm.com/downloads");
+    logError("Git is not installed. Please install git first.");
+    logInfo("Download git at: https://git-scm.com/downloads");
     process.exit(1);
   }
 
-  logSuccess("Git đã sẵn sàng");
+  logSuccess("Git is ready");
 
   // ── Step 2: Clone repo ────────────────────────────────────────────
-  logStep(2, TOTAL_STEPS, "Tải superpowers từ GitHub...");
+  logStep(2, TOTAL_STEPS, "Downloading superpowers from GitHub...");
 
   try {
     logInfo(`Cloning ${REPO_URL} (branch: ${branch})...`);
     cloneRepo({ repo_url: REPO_URL, target_dir: temp_dir, branch });
-    logSuccess("Đã tải xong repo superpowers");
+    logSuccess("Successfully downloaded superpowers repo");
   } catch (err) {
-    logError(`Không thể clone repo: ${err.message}`);
+    logError(`Failed to clone repo: ${err.message}`);
     cleanUp(temp_dir);
     process.exit(1);
   }
 
   // ── Step 3: Copy files ────────────────────────────────────────────
-  logStep(3, TOTAL_STEPS, "Copy skills, agents, commands, hooks...");
+  logStep(3, TOTAL_STEPS, "Copying skills, agents, commands, hooks...");
 
   let total_files = 0;
 
-  for (const item of COPY_MAP) {
+  for (const item of copy_map) {
     const source_path = join(temp_dir, item.source);
     const dest_path = join(resolved_target, item.dest_sub);
 
     if (!existsSync(source_path)) {
-      logWarning(`Không tìm thấy thư mục: ${item.source}`);
+      logWarning(`Directory not found: ${item.source}`);
       continue;
     }
 
     if (existsSync(dest_path) && !is_force && !is_update) {
-      logWarning(`${item.dest_sub} đã tồn tại. Dùng --force để ghi đè.`);
+      logWarning(`${item.dest_sub} already exists. Use --force to overwrite.`);
       continue;
     }
 
-    // Xóa thư mục cũ nếu update/force
+    // Remove old directory if update/force
     if (existsSync(dest_path) && (is_force || is_update)) {
       cleanUp(dest_path);
     }
@@ -217,28 +244,34 @@ export function runInit({ target_dir, branch, is_force, is_update }) {
     logSuccess(`${item.source}/ → ${item.dest_sub} (${count} files)`);
   }
 
-  logInfo(`Tổng cộng: ${total_files} files đã được copy`);
+  logInfo(`Total: ${total_files} files copied`);
 
-  // ── Step 4: Setup GEMINI.md, gemini-extension.json, .gitignore ────
-  logStep(4, TOTAL_STEPS, "Cấu hình GEMINI.md, gemini-extension.json, .gitignore...");
-
-  setupGeminiMd(resolved_target, is_force || is_update);
-  setupGeminiExtension(temp_dir, resolved_target, is_force || is_update);
-  setupGitignore(resolved_target);
+  // ── Step 4: Setup config files ────────────────────────────────────
+  if (is_global) {
+    logStep(4, TOTAL_STEPS, "Configuring GEMINI.md (global)...");
+    setupGeminiMd(resolved_target, is_force || is_update, { is_global: true });
+    // Global mode: gemini-extension.json and .gitignore are not needed
+    logInfo("Skipping gemini-extension.json and .gitignore (not needed for global mode)");
+  } else {
+    logStep(4, TOTAL_STEPS, "Configuring GEMINI.md, gemini-extension.json, .gitignore...");
+    setupGeminiMd(resolved_target, is_force || is_update);
+    setupGeminiExtension(temp_dir, resolved_target, is_force || is_update);
+    setupGitignore(resolved_target);
+  }
 
   // ── Step 5: Cleanup ───────────────────────────────────────────────
-  logStep(5, TOTAL_STEPS, "Dọn dẹp...");
+  logStep(5, TOTAL_STEPS, "Cleaning up...");
 
   cleanUp(temp_dir);
-  logSuccess("Đã xóa temp files");
+  logSuccess("Removed temp files");
 
   // ── Done ──────────────────────────────────────────────────────────
   console.log("");
   console.log(
-    `${LOG_COLORS.green}${LOG_COLORS.bold}🎉 ${action_name} superpowers thành công!${LOG_COLORS.reset}`
+    `${LOG_COLORS.green}${LOG_COLORS.bold}🎉 ${action_name} superpowers completed! [${mode_label}]${LOG_COLORS.reset}`
   );
   console.log("");
-  console.log(`${LOG_COLORS.cyan}Các skills đã được cài đặt:${LOG_COLORS.reset}`);
+  console.log(`${LOG_COLORS.cyan}Installed skills:${LOG_COLORS.reset}`);
   console.log("  • brainstorming           - Socratic design refinement");
   console.log("  • dispatching-parallel-agents - Concurrent subagent workflows");
   console.log("  • executing-plans         - Batch execution with checkpoints");
@@ -254,8 +287,14 @@ export function runInit({ target_dir, branch, is_force, is_update }) {
   console.log("  • writing-plans           - Detailed implementation plans");
   console.log("  • writing-skills          - Create new skills");
   console.log("");
+
+  if (is_global) {
+    console.log(`${LOG_COLORS.dim}Skills installed at: ${resolved_target}${LOG_COLORS.reset}`);
+    console.log(`${LOG_COLORS.dim}Skills will be available across all projects.${LOG_COLORS.reset}`);
+  }
+
   console.log(
-    `${LOG_COLORS.dim}Chạy "npx superpower_setup update" để cập nhật lên phiên bản mới nhất.${LOG_COLORS.reset}`
+    `${LOG_COLORS.dim}Run "npx superpower_setup update${is_global ? " --global" : ""}" to update to the latest version.${LOG_COLORS.reset}`
   );
   console.log("");
 }
